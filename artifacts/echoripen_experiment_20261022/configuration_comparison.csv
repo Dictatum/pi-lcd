@@ -1,0 +1,4 @@
+configuration,validation_accuracy,validation_macro_f1,epochs_run,checkpoint
+small,0.7317073170731707,0.5684750337381916,69,D:\Shool\ECHORIPEN_AIOT\artifacts\echoripen_experiment_20261022\small\best.keras
+medium,0.7804878048780488,0.6817460317460317,23,D:\Shool\ECHORIPEN_AIOT\artifacts\echoripen_experiment_20261022\medium\best.keras
+regularized,0.7073170731707317,0.5867612293144208,55,D:\Shool\ECHORIPEN_AIOT\artifacts\echoripen_experiment_20261022\regularized\best.keras
