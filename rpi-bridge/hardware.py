@@ -132,6 +132,15 @@ def get_components_status() -> dict:
             mic_detail = f"{len(inputs)} input device(s) detected" if mic_avail else "No microphone input device detected"
         except Exception as e:
             mic_detail = f"Audio query error: {e}"
+    if not mic_avail:
+        try:
+            import subprocess
+            ar = subprocess.run(["arecord", "-l"], capture_output=True, text=True, timeout=2)
+            if "card " in ar.stdout:
+                mic_avail = True
+                mic_detail = "ALSA I2S/capture card detected"
+        except Exception:
+            pass
 
     tap_cfg = cfg.get("tapper", {})
 
@@ -208,6 +217,97 @@ def run_simulation(durian_id: str = "DUR-SIM") -> dict:
     }
 
 
+def _capture_chamber_audio(secs: float, target_sr: int = 22050) -> np.ndarray:
+    """Captures audio from INMP441 I2S (48kHz stereo S32_LE) or USB mic, removes DC offset, and resamples to target_sr."""
+    import subprocess
+    import tempfile
+
+    raw = None
+    rec_sr = target_sr
+
+    if sd is not None:
+        devs = sd.query_devices()
+        in_idx = None
+        native_sr = 48000
+        ch = 1
+        for idx, d in enumerate(devs):
+            if d.get("max_input_channels", 0) > 0:
+                in_idx = idx
+                native_sr = int(d.get("default_samplerate") or 48000)
+                ch = 2 if int(d.get("max_input_channels", 1)) >= 2 else 1
+                break
+        if in_idx is not None:
+            for try_sr, try_dev in ((target_sr, None), (native_sr, in_idx), (48000, in_idx)):
+                try:
+                    chunks = []
+
+                    def cb(indata, frames, t, status):
+                        if not _cancel_event.is_set():
+                            chunks.append(indata.copy())
+
+                    with sd.InputStream(device=try_dev, samplerate=try_sr, channels=ch, dtype="float32", callback=cb):
+                        deadline = time.time() + secs
+                        while time.time() < deadline:
+                            if _cancel_event.is_set():
+                                raise RuntimeError("Assessment cancelled")
+                            time.sleep(0.05)
+                    if chunks:
+                        raw = np.concatenate(chunks, axis=0)
+                        rec_sr = try_sr
+                        break
+                except RuntimeError:
+                    raise
+                except Exception:
+                    continue
+
+    # Fallback to ALSA arecord (handles INMP441 S32_LE 48kHz directly via plughw)
+    if raw is None:
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+            tmp_wav = tf.name
+        try:
+            dur_int = max(1, int(round(secs)))
+            subprocess.run(
+                ["arecord", "-D", "plughw:0,0", "-f", "S32_LE", "-r", "48000", "-c", "2", "-d", str(dur_int), tmp_wav],
+                check=True,
+                capture_output=True,
+            )
+            if librosa is not None:
+                y, _ = librosa.load(tmp_wav, sr=target_sr, mono=False)
+                raw = y.T if y.ndim > 1 else y
+                rec_sr = target_sr
+        finally:
+            try:
+                os.unlink(tmp_wav)
+            except OSError:
+                pass
+
+    if raw is None or raw.size == 0:
+        raise RuntimeError("No audio captured from chamber microphone")
+
+    arr = np.asarray(raw, dtype=np.float32)
+    if arr.ndim == 2 and arr.shape[1] >= 2:
+        arr = arr - np.mean(arr, axis=0, keepdims=True)
+        e0 = float(np.sqrt(np.mean(arr[:, 0] ** 2)))
+        e1 = float(np.sqrt(np.mean(arr[:, 1] ** 2)))
+        if e0 > 1e-5 and e1 > 1e-5:
+            mono = 0.5 * (arr[:, 0] + arr[:, 1])
+        else:
+            mono = arr[:, 0] if e0 >= e1 else arr[:, 1]
+    else:
+        mono = arr.flatten()
+        mono = mono - float(np.mean(mono))
+
+    if rec_sr != target_sr and librosa is not None:
+        mono = librosa.resample(mono, orig_sr=rec_sr, target_sr=target_sr).astype(np.float32)
+
+    peak = float(np.max(np.abs(mono)))
+    # Auto-gain normalize quiet INMP441 I2S captures (24-bit in 32-bit container) when real signal is present
+    if 0.0005 <= peak < 0.05:
+        mono = (mono / peak * 0.35).astype(np.float32)
+
+    return mono
+
+
 def test_component(name: str, allow_mechanical: bool = False, owner: str = "server") -> dict:
     comps = get_components_status()
     if name not in comps:
@@ -218,10 +318,9 @@ def test_component(name: str, allow_mechanical: bool = False, owner: str = "serv
                 return {"component": name, "passed": False, "detail": comps["microphone"]["detail"]}
             cfg = load_config()
             sr = int(cfg.get("sample_rate", 22050))
-            rec = sd.rec(int(sr * 1.0), samplerate=sr, channels=1, dtype="float32")
-            sd.wait()
+            rec = _capture_chamber_audio(1.0, sr)
             peak = float(np.max(np.abs(rec)))
-            return {"component": name, "passed": True, "peak": round(peak, 4), "detail": f"Captured 1.0s mono @ {sr} Hz (peak={peak:.4f})"}
+            return {"component": name, "passed": True, "peak": round(peak, 4), "detail": f"Captured 1.0s INMP441/chamber audio @ {sr} Hz (peak={peak:.4f})"}
 
         if name == "model":
             if not comps["model"]["ready"]:
@@ -273,24 +372,9 @@ def run_automatic_assessment(durian_id: str, owner: str = "server") -> dict:
     clear_cancel()
     with HardwareLock(owner):
         t0 = time.time()
-        chunks = []
-
-        def cb(indata, frames, t, status):
-            if not _cancel_event.is_set():
-                chunks.append(indata.copy())
-
-        with sd.InputStream(samplerate=sr, channels=1, dtype="float32", callback=cb):
-            deadline = time.time() + secs
-            while time.time() < deadline:
-                if _cancel_event.is_set():
-                    raise RuntimeError("Assessment cancelled")
-                time.sleep(0.05)
-
+        audio = _capture_chamber_audio(secs, sr)
         dur_ms = int((time.time() - t0) * 1000)
-        if not chunks:
-            raise RuntimeError("No audio captured from chamber microphone")
 
-        audio = np.concatenate(chunks, axis=0).flatten()
         peak = float(np.max(np.abs(audio)))
         if peak < min_peak:
             raise RuntimeError(f"Chamber microphone signal too weak (peak={peak:.4f} < {min_peak})")
