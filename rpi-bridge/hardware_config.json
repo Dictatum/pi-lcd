@@ -1,0 +1,15 @@
+{
+  "sample_rate": 22050,
+  "capture_seconds": 4.5,
+  "min_signal_peak": 0.01,
+  "microphone": {
+    "device": null
+  },
+  "tapper": {
+    "configured": false,
+    "mounted_and_safe": false,
+    "gpio_pin": null,
+    "tap_count": 3,
+    "tap_interval_ms": 600
+  }
+}
