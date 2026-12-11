@@ -14,7 +14,7 @@ import numpy as np  # type: ignore[import-not-found]
 
 try:
     import sounddevice as sd  # type: ignore[import-not-found]
-except ImportError:
+except (ImportError, OSError):
     sd = None
 
 try:
