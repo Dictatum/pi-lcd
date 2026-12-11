@@ -32,7 +32,7 @@ except ImportError:
         tflite = None
 
 BASE_DIR = Path(__file__).parent
-DEPLOY_DIR = BASE_DIR / "deployment"
+DEPLOY_DIR = BASE_DIR / "deployment" if (BASE_DIR / "deployment").exists() else BASE_DIR.parent / "deployment"
 AUDIO_DIR = BASE_DIR / "recordings"
 CONFIG_PATH = BASE_DIR / "hardware_config.json"
 LOCK_PATH = BASE_DIR / ".hardware.lock"

@@ -10,7 +10,8 @@ SERVICE_NAME="echoripen-bridge.service"
 echo "[1/4] Creating Python virtual environment..."
 python3 -m venv "$VENV_DIR"
 "$VENV_DIR/bin/pip" install --upgrade pip
-"$VENV_DIR/bin/pip" install fastapi uvicorn sounddevice librosa numpy scipy tflite-runtime
+"$VENV_DIR/bin/pip" install fastapi uvicorn sounddevice librosa numpy scipy
+"$VENV_DIR/bin/pip" install ai-edge-litert || "$VENV_DIR/bin/pip" install tflite-runtime
 
 echo "[2/4] Validating model artifacts..."
 DEPLOY_DIR="$APP_DIR/deployment"
