@@ -292,6 +292,9 @@ def run_simulation(durian_id: str = "DUR-SIM") -> dict:
     }
 
 
+_last_channel_peaks: list[float] = []
+
+
 def _capture_chamber_audio(secs: float, target_sr: int = 22050) -> np.ndarray:
     """Captures audio from INMP441 I2S (48kHz stereo S32_LE) or USB mic, removes DC offset, and resamples to target_sr."""
     import subprocess
@@ -372,16 +375,24 @@ def _capture_chamber_audio(secs: float, target_sr: int = 22050) -> np.ndarray:
     if raw is None or raw.size == 0:
         raise RuntimeError("No audio captured from chamber microphone")
 
+    global _last_channel_peaks
     arr = np.asarray(raw, dtype=np.float32)
     if arr.ndim == 1:
         arr = arr[:, None]
     arr = arr - np.mean(arr, axis=0, keepdims=True)
+    _last_channel_peaks = [round(float(np.max(np.abs(arr[:, i]))), 5) for i in range(arr.shape[1])]
     channel = mic_cfg.get("channel")
     if channel is None:
-        channel = int(np.argmax(np.mean(arr ** 2, axis=0)))
-    if type(channel) is not int or not 0 <= channel < arr.shape[1]:
-        raise RuntimeError("Configured microphone channel is unavailable.")
-    mono = arr[:, channel]
+        if arr.shape[1] >= 2:
+            rms_list = [float(np.sqrt(np.mean(arr[:, i] ** 2))) for i in range(arr.shape[1])]
+            active = [arr[:, i] for i, r in enumerate(rms_list) if r > 1e-5]
+            mono = (sum(active) / len(active)).astype(np.float32) if active else arr[:, int(np.argmax(rms_list))]
+        else:
+            mono = arr[:, 0]
+    else:
+        if type(channel) is not int or not 0 <= channel < arr.shape[1]:
+            raise RuntimeError("Configured microphone channel is unavailable.")
+        mono = arr[:, channel]
 
     if rec_sr != target_sr and librosa is not None:
         mono = librosa.resample(mono, orig_sr=rec_sr, target_sr=target_sr).astype(np.float32)
@@ -453,7 +464,8 @@ def test_component(name: str, allow_mechanical: bool = False, owner: str = "serv
             rec = _capture_chamber_audio(1.0, sr)
             peak, ratio = _tap_levels(rec, sr)
             passed = peak >= float(cfg.get("min_signal_peak", 0.0005))
-            return {"component": name, "passed": passed, "peak": round(peak, 5), "detail": f"Captured 1.0s @ {sr} Hz (peak={peak:.5f}, transient ratio={ratio:.1f}x)"}
+            ch_info = ", ".join(f"ch{i}={p:.5f}" for i, p in enumerate(_last_channel_peaks))
+            return {"component": name, "passed": passed, "peak": round(peak, 5), "channels": _last_channel_peaks, "detail": f"Captured 1.0s @ {sr} Hz ({ch_info or f'peak={peak:.5f}'}, ratio={ratio:.1f}x)"}
 
         if name == "model":
             if not comps["model"]["ready"]:
