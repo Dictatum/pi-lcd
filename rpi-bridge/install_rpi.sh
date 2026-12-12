@@ -11,7 +11,7 @@ echo "[1/4] Installing system audio library & Python virtual environment..."
 sudo apt-get update -y && sudo apt-get install -y libportaudio2
 python3 -m venv "$VENV_DIR"
 "$VENV_DIR/bin/pip" install --upgrade pip
-"$VENV_DIR/bin/pip" install fastapi uvicorn sounddevice librosa numpy scipy
+"$VENV_DIR/bin/pip" install fastapi uvicorn sounddevice librosa numpy scipy RPi.GPIO
 "$VENV_DIR/bin/pip" install ai-edge-litert || "$VENV_DIR/bin/pip" install tflite-runtime
 
 echo "[2/4] Validating model artifacts..."

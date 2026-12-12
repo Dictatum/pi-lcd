@@ -72,9 +72,22 @@ def assess_cancel():
     return {"status": "cancelling"}
 
 
+@app.post("/hardware/stepper/config")
+def stepper_config(payload: dict):
+    try:
+        return hw.configure_stepper(
+            step_pin=int(payload["step_pin"]),
+            direction_pin=int(payload["direction_pin"]),
+            test_steps=int(payload.get("test_steps", 20)),
+            mounted_and_safe=bool(payload.get("mounted_and_safe", True)),
+        )
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
 @app.post("/hardware/test/{component}")
 def test_component(component: str, payload: dict | None = None):
-    allow_mech = bool((payload or {}).get("allow_mechanical", False))
+    allow_mech = (payload or {}).get("allow_mechanical") is True
     try:
         return hw.test_component(component, allow_mechanical=allow_mech, owner="server")
     except hw.HardwareBusyError as e:

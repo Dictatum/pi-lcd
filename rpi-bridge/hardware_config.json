@@ -1,9 +1,20 @@
 {
   "sample_rate": 22050,
   "capture_seconds": 4.5,
-  "min_signal_peak": 0.01,
+  "min_signal_peak": 0.0005,
+  "min_tap_ratio": 4.0,
   "microphone": {
-    "device": null
+    "device": null,
+    "alsa_device": "plughw:0,0",
+    "channel": null,
+    "target_peak": 0.35
+  },
+  "stepper": {
+    "configured": false,
+    "mounted_and_safe": false,
+    "step_pin": null,
+    "direction_pin": null,
+    "test_steps": 20
   },
   "tapper": {
     "configured": false,
