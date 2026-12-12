@@ -528,11 +528,20 @@ def match_microphone_level(audio: np.ndarray, peak: float, cfg: dict) -> np.ndar
     return audio
 
 
-def configure_stepper(step_pin: int, direction_pin: int, test_steps: int = 20, mounted_and_safe: bool = True) -> dict:
+def configure_stepper(
+    step_pin: int,
+    direction_pin: int,
+    test_steps: int = 40,
+    mounted_and_safe: bool = True,
+    step_delay_us: float = 900.0,
+    start_delay_us: float | None = None,
+) -> dict:
     if not (0 <= step_pin <= 27 and 0 <= direction_pin <= 27) or step_pin == direction_pin:
         raise ValueError("STEP and DIR must be distinct BCM GPIO pins (0-27).")
-    if not (1 <= test_steps <= 100):
-        raise ValueError("test_steps must be between 1 and 100.")
+    if not (1 <= test_steps <= 400):
+        raise ValueError("test_steps must be between 1 and 400.")
+    run_us = max(300.0, min(8000.0, float(step_delay_us)))
+    start_us = max(run_us, min(10000.0, float(start_delay_us) if start_delay_us is not None else run_us * 2.0))
     cfg = load_config()
     cfg["stepper"] = {
         "configured": True,
@@ -540,9 +549,12 @@ def configure_stepper(step_pin: int, direction_pin: int, test_steps: int = 20, m
         "step_pin": int(step_pin),
         "direction_pin": int(direction_pin),
         "test_steps": int(test_steps),
+        "step_delay_us": round(run_us, 1),
+        "start_delay_us": round(start_us, 1),
+        "accel_steps": 8,
     }
     CONFIG_PATH.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
-    return get_components_status()["stepper"]
+    return get_components_status(force_refresh=True)["stepper"]
 
 
 def test_component(name: str, allow_mechanical: bool = False, owner: str = "server") -> dict:

@@ -79,8 +79,10 @@ def stepper_config(payload: dict):
         return hw.configure_stepper(
             step_pin=int(payload["step_pin"]),
             direction_pin=int(payload["direction_pin"]),
-            test_steps=int(payload.get("test_steps", 20)),
+            test_steps=int(payload.get("test_steps", 40)),
             mounted_and_safe=bool(payload.get("mounted_and_safe", True)),
+            step_delay_us=float(payload.get("step_delay_us", 900.0)),
+            start_delay_us=float(payload["start_delay_us"]) if payload.get("start_delay_us") is not None else None,
         )
     except Exception as e:
         raise HTTPException(400, str(e))
