@@ -125,29 +125,33 @@ def _stepper_blocker(cfg: dict) -> str | None:
     return None
 
 
-def _jog_stepper(cfg: dict) -> int:
+def _jog_stepper(cfg: dict, tap_count: int = 3, interval_ms: int = 450) -> int:
     import RPi.GPIO as gpio  # type: ignore[import-not-found]
 
     step, direction = cfg["step_pin"], cfg["direction_pin"]
-    steps = cfg.get("test_steps", 20)
+    steps = int(cfg.get("test_steps", 40))
+    delay_s = max(0.0004, min(0.01, float(cfg.get("step_delay_ms", 1.0)) / 1000.0))
     gpio.setmode(gpio.BCM)
     pins = []
     try:
         for pin in (step, direction):
             gpio.setup(pin, gpio.OUT, initial=gpio.LOW)
             pins.append(pin)
-        for level in (gpio.HIGH, gpio.LOW):
-            if _cancel_event.is_set():
-                raise RuntimeError("Stepper test stopped. Check the arm position before retrying.")
-            gpio.output(direction, level)
-            for _ in range(steps):
-                if _cancel_event.wait(0.005):
-                    raise RuntimeError("Stepper test stopped. Check the arm position before retrying.")
-                gpio.output(step, gpio.HIGH)
-                stopped = _cancel_event.wait(0.005)
-                gpio.output(step, gpio.LOW)
-                if stopped:
-                    raise RuntimeError("Stepper test stopped. Check the arm position before retrying.")
+        for rep in range(max(1, int(tap_count))):
+            for level in (gpio.HIGH, gpio.LOW):
+                if _cancel_event.is_set():
+                    raise RuntimeError("Stepper stopped. Check the arm position before retrying.")
+                gpio.output(direction, level)
+                for _ in range(steps):
+                    if _cancel_event.wait(delay_s):
+                        raise RuntimeError("Stepper stopped. Check the arm position before retrying.")
+                    gpio.output(step, gpio.HIGH)
+                    stopped = _cancel_event.wait(delay_s)
+                    gpio.output(step, gpio.LOW)
+                    if stopped:
+                        raise RuntimeError("Stepper stopped. Check the arm position before retrying.")
+            if rep < tap_count - 1 and _cancel_event.wait(max(0.05, interval_ms / 1000.0)):
+                raise RuntimeError("Stepper stopped. Check the arm position before retrying.")
     finally:
         if pins:
             gpio.cleanup(pins)
@@ -518,7 +522,26 @@ def run_automatic_assessment(durian_id: str, owner: str = "server") -> dict:
     with HardwareLock(owner):
         clear_cancel()
         t0 = time.time()
+        stepper_cfg = cfg.get("stepper", {})
+        tap_thread = None
+        if _stepper_blocker(stepper_cfg) is None:
+            tap_cfg = cfg.get("tapper", {})
+            t_count = int(tap_cfg.get("tap_count", 3))
+            t_interval = int(tap_cfg.get("tap_interval_ms", 600))
+
+            def _run_taps():
+                if not _cancel_event.wait(0.45):
+                    try:
+                        _jog_stepper(stepper_cfg, tap_count=t_count, interval_ms=t_interval)
+                    except Exception:
+                        pass
+
+            tap_thread = threading.Thread(target=_run_taps, daemon=True)
+            tap_thread.start()
+
         audio = _capture_chamber_audio(secs, sr)
+        if tap_thread is not None:
+            tap_thread.join(timeout=2.0)
         dur_ms = int((time.time() - t0) * 1000)
 
         peak, ratio = _tap_levels(audio, sr)
