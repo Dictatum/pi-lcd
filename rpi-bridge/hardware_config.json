@@ -14,7 +14,10 @@
     "mounted_and_safe": false,
     "step_pin": null,
     "direction_pin": null,
-    "test_steps": 20
+    "test_steps": 40,
+    "step_delay_us": 600,
+    "start_delay_us": 1300,
+    "accel_steps": 8
   },
   "tapper": {
     "configured": false,

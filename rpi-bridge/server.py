@@ -13,6 +13,7 @@ import hardware as hw
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    hw.preload_model()
     yield
     hw.stop_all()
 

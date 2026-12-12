@@ -56,22 +56,41 @@ class HardwareBusyError(RuntimeError):
     pass
 
 
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
 class HardwareLock:
-    """Process-safe lock file preventing simultaneous CLI and server hardware access."""
+    """Process-safe lock file with stale-PID recovery preventing simultaneous CLI and server access."""
 
     def __init__(self, owner: str = "unknown"):
         self.owner = owner
         self._fd = None
 
     def acquire(self):
-        try:
-            self._fd = os.open(str(LOCK_PATH), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.write(self._fd, f"{self.owner}:{os.getpid()}:{int(time.time())}".encode())
-            os.close(self._fd)
-            self._fd = None
-        except FileExistsError:
-            holder = LOCK_PATH.read_text(errors="replace").strip() if LOCK_PATH.exists() else "active process"
-            raise HardwareBusyError(f"Hardware is currently in use by {holder}")
+        for attempt in range(2):
+            try:
+                self._fd = os.open(str(LOCK_PATH), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(self._fd, f"{self.owner}:{os.getpid()}:{int(time.time())}".encode())
+                os.close(self._fd)
+                self._fd = None
+                return
+            except FileExistsError:
+                holder = LOCK_PATH.read_text(errors="replace").strip() if LOCK_PATH.exists() else ""
+                parts = holder.split(":")
+                if attempt == 0 and len(parts) >= 2 and parts[1].isdigit() and not _pid_alive(int(parts[1])):
+                    try:
+                        LOCK_PATH.unlink()
+                        continue
+                    except OSError:
+                        pass
+                raise HardwareBusyError(f"Hardware is currently in use by {holder or 'active process'}")
 
     def release(self):
         try:
@@ -125,40 +144,87 @@ def _stepper_blocker(cfg: dict) -> str | None:
     return None
 
 
+def _busy_wait_until(target_ns: int):
+    """Jitter-free sub-2ms wait using perf_counter_ns without OS Event.wait overshoot."""
+    while time.perf_counter_ns() < target_ns:
+        pass
+
+
+def _ramp_delay_ns(i: int, total: int, run_ns: int, start_ns: int, accel_steps: int) -> int:
+    if accel_steps <= 0:
+        return run_ns
+    edge = min(i, total - 1 - i)
+    if edge >= accel_steps:
+        return run_ns
+    frac = 1.0 - (edge / float(accel_steps))
+    return int(run_ns + (start_ns - run_ns) * frac)
+
+
+def _pulse_steps(gpio, step_pin: int, count: int, run_ns: int, start_ns: int, accel_steps: int, check_cancel: bool = True) -> int:
+    moved = 0
+    for i in range(count):
+        if check_cancel and _cancel_event.is_set():
+            break
+        d_ns = _ramp_delay_ns(i, count, run_ns, start_ns, accel_steps)
+        gpio.output(step_pin, gpio.HIGH)
+        _busy_wait_until(time.perf_counter_ns() + d_ns)
+        gpio.output(step_pin, gpio.LOW)
+        _busy_wait_until(time.perf_counter_ns() + d_ns)
+        moved += 1
+    return moved
+
+
 def _jog_stepper(cfg: dict, tap_count: int = 3, interval_ms: int = 450) -> int:
+    """Stable accel/decel stepper tap cycle with guaranteed return to idle position on cancel/error."""
     import RPi.GPIO as gpio  # type: ignore[import-not-found]
 
     step, direction = cfg["step_pin"], cfg["direction_pin"]
-    steps = int(cfg.get("test_steps", 40))
-    delay_s = max(0.0004, min(0.01, float(cfg.get("step_delay_ms", 1.0)) / 1000.0))
+    steps = max(1, min(400, int(cfg.get("test_steps", 40))))
+    run_us = max(250.0, min(8000.0, float(cfg.get("step_delay_us", float(cfg.get("step_delay_ms", 0.6)) * 1000.0))))
+    start_us = max(run_us, min(10000.0, float(cfg.get("start_delay_us", run_us * 2.2))))
+    accel_steps = max(0, min(steps // 2, int(cfg.get("accel_steps", 8))))
+    run_ns, start_ns = int(run_us * 1000), int(start_us * 1000)
+
     gpio.setmode(gpio.BCM)
+    net_pos = 0
     pins = []
     try:
         for pin in (step, direction):
             gpio.setup(pin, gpio.OUT, initial=gpio.LOW)
             pins.append(pin)
         for rep in range(max(1, int(tap_count))):
-            for level in (gpio.HIGH, gpio.LOW):
-                if _cancel_event.is_set():
-                    raise RuntimeError("Stepper stopped. Check the arm position before retrying.")
-                gpio.output(direction, level)
-                for _ in range(steps):
-                    if _cancel_event.wait(delay_s):
-                        raise RuntimeError("Stepper stopped. Check the arm position before retrying.")
-                    gpio.output(step, gpio.HIGH)
-                    stopped = _cancel_event.wait(delay_s)
-                    gpio.output(step, gpio.LOW)
-                    if stopped:
-                        raise RuntimeError("Stepper stopped. Check the arm position before retrying.")
+            if _cancel_event.is_set():
+                raise RuntimeError("Stepper stopped.")
+            # Forward strike
+            gpio.output(direction, gpio.HIGH)
+            _busy_wait_until(time.perf_counter_ns() + 20_000)  # 20us DIR setup
+            fwd = _pulse_steps(gpio, step, steps, run_ns, start_ns, accel_steps, check_cancel=True)
+            net_pos += fwd
+            if fwd < steps:
+                raise RuntimeError("Stepper stopped.")
+            # Retract to idle
+            gpio.output(direction, gpio.LOW)
+            _busy_wait_until(time.perf_counter_ns() + 20_000)
+            bwd = _pulse_steps(gpio, step, fwd, run_ns, start_ns, accel_steps, check_cancel=False)
+            net_pos -= bwd
             if rep < tap_count - 1 and _cancel_event.wait(max(0.05, interval_ms / 1000.0)):
-                raise RuntimeError("Stepper stopped. Check the arm position before retrying.")
+                raise RuntimeError("Stepper stopped.")
     finally:
+        # Always return arm to idle position if stopped mid-stroke
+        if net_pos > 0 and pins:
+            gpio.output(direction, gpio.LOW)
+            _busy_wait_until(time.perf_counter_ns() + 20_000)
+            _pulse_steps(gpio, step, net_pos, run_ns, start_ns, accel_steps, check_cancel=False)
         if pins:
             gpio.cleanup(pins)
     return steps
 
 
-def get_components_status() -> dict:
+def get_components_status(force_refresh: bool = False) -> dict:
+    global _status_cache
+    now = time.monotonic()
+    if not force_refresh and _status_cache is not None and (now - _status_cache[0]) < 2.0:
+        return _status_cache[1]
     cfg = load_config()
     model_ok = (
         tflite is not None
@@ -190,7 +256,7 @@ def get_components_status() -> dict:
     stepper_cfg = cfg.get("stepper", {})
     stepper_blocker = _stepper_blocker(stepper_cfg)
 
-    return {
+    status = {
         "microphone": {
             "name": "Chamber Microphone",
             "available": mic_avail,
@@ -210,7 +276,7 @@ def get_components_status() -> dict:
             "available": stepper_blocker is None,
             "configured": stepper_cfg.get("configured") is True,
             "ready": stepper_blocker is None,
-            "detail": stepper_blocker or "Ready for a short out-and-back jog.",
+            "detail": stepper_blocker or "Ready for calibrated 3x tap cycle.",
         },
         "tapper": {
             "name": "Calibrated Tapper",
@@ -225,6 +291,8 @@ def get_components_status() -> dict:
             ),
         },
     }
+    _status_cache = (now, status)
+    return status
 
 
 def _clean_acoustic_signal(audio: np.ndarray, sr: int = 22050) -> np.ndarray:
@@ -252,32 +320,59 @@ def _clean_acoustic_signal(audio: np.ndarray, sr: int = 22050) -> np.ndarray:
     return y
 
 
+_cached_interp = None
+_cached_in_idx = None
+_cached_out_idx = None
+_cached_norm_mean = 0.0
+_cached_norm_std = 1.0
+_cached_labels: list[str] | None = None
+_infer_lock = threading.Lock()
+_status_cache: tuple[float, dict] | None = None
+_preferred_audio_sr: int | None = None
+
+
+def preload_model() -> bool:
+    """Preload and reuse TFLite interpreter, normalization stats, and labels."""
+    global _cached_interp, _cached_in_idx, _cached_out_idx, _cached_norm_mean, _cached_norm_std, _cached_labels
+    if tflite is None or not (DEPLOY_DIR / "echoripen_model.tflite").exists():
+        return False
+    with _infer_lock:
+        if _cached_interp is not None:
+            return True
+        norm_path = DEPLOY_DIR / "mfcc_normalization.npz"
+        if norm_path.exists():
+            npz = np.load(norm_path)
+            _cached_norm_mean = float(npz["mean"].reshape(-1)[0])
+            _cached_norm_std = max(float(npz["std"].reshape(-1)[0]), 1e-6)
+        _cached_labels = load_labels()
+        interp = tflite.Interpreter(model_path=str(DEPLOY_DIR / "echoripen_model.tflite"))
+        interp.allocate_tensors()
+        _cached_in_idx = interp.get_input_details()[0]["index"]
+        _cached_out_idx = interp.get_output_details()[0]["index"]
+        _cached_interp = interp
+        return True
+
+
 def run_tflite(audio: np.ndarray) -> tuple[str, float, dict[str, float]]:
     if librosa is None or tflite is None:
         raise RuntimeError("librosa or tflite runtime not installed")
     if audio.size < 2048 or not np.all(np.isfinite(audio)) or not np.any(audio):
         raise ValueError("Audio is too short, silent, or invalid.")
+    if not preload_model():
+        raise RuntimeError("Model artifacts missing in deployment/")
     cleaned = _clean_acoustic_signal(audio, 22050)
     mfcc = librosa.feature.mfcc(y=cleaned, sr=22050, n_mfcc=40, n_fft=2048, hop_length=512)
     old_pos = np.linspace(0, 1, mfcc.shape[1])
     new_pos = np.linspace(0, 1, 128)
     features = np.stack([np.interp(new_pos, old_pos, row) for row in mfcc]).astype(np.float32)
+    features = (features - _cached_norm_mean) / _cached_norm_std
 
-    norm_path = DEPLOY_DIR / "mfcc_normalization.npz"
-    if norm_path.exists():
-        npz = np.load(norm_path)
-        mean = float(npz["mean"].reshape(-1)[0])
-        std = max(float(npz["std"].reshape(-1)[0]), 1e-6)
-        features = (features - mean) / std
-
-    interp = tflite.Interpreter(model_path=str(DEPLOY_DIR / "echoripen_model.tflite"))
-    interp.allocate_tensors()
-    in_det = interp.get_input_details()[0]
-    inp = features[np.newaxis, ..., np.newaxis].astype(np.float32)
-    interp.set_tensor(in_det["index"], inp)
-    interp.invoke()
-    out = interp.get_tensor(interp.get_output_details()[0]["index"])[0]
-    labels = load_labels()
+    with _infer_lock:
+        inp = features[np.newaxis, ..., np.newaxis].astype(np.float32)
+        _cached_interp.set_tensor(_cached_in_idx, inp)
+        _cached_interp.invoke()
+        out = _cached_interp.get_tensor(_cached_out_idx)[0]
+    labels = _cached_labels or DEFAULT_LABELS
     scores = {labels[i]: float(out[i]) for i in range(len(labels))}
     best = max(scores, key=scores.get)
     return best, scores[best], scores
@@ -326,7 +421,13 @@ def _capture_chamber_audio(secs: float, target_sr: int = 22050) -> np.ndarray:
                 ch = 2 if int(d.get("max_input_channels", 1)) >= 2 else 1
                 break
         if in_idx is not None:
-            for try_sr in dict.fromkeys((target_sr, native_sr, 48000)):
+            global _preferred_audio_sr
+            sr_candidates = (
+                (_preferred_audio_sr,)
+                if _preferred_audio_sr is not None
+                else tuple(dict.fromkeys((native_sr, 48000, target_sr)))
+            )
+            for try_sr in sr_candidates:
                 try:
                     chunks = []
 
@@ -343,6 +444,7 @@ def _capture_chamber_audio(secs: float, target_sr: int = 22050) -> np.ndarray:
                     if chunks:
                         raw = np.concatenate(chunks, axis=0)
                         rec_sr = try_sr
+                        _preferred_audio_sr = try_sr
                         break
                 except Exception:
                     if _cancel_event.is_set():
@@ -521,7 +623,7 @@ def run_automatic_assessment(durian_id: str, owner: str = "server") -> dict:
 
     with HardwareLock(owner):
         clear_cancel()
-        t0 = time.time()
+        t0 = time.monotonic()
         stepper_cfg = cfg.get("stepper", {})
         tap_thread = None
         if _stepper_blocker(stepper_cfg) is None:
@@ -530,7 +632,7 @@ def run_automatic_assessment(durian_id: str, owner: str = "server") -> dict:
             t_interval = int(tap_cfg.get("tap_interval_ms", 600))
 
             def _run_taps():
-                if not _cancel_event.wait(0.45):
+                if not _cancel_event.wait(0.25):
                     try:
                         _jog_stepper(stepper_cfg, tap_count=t_count, interval_ms=t_interval)
                     except Exception:
@@ -541,19 +643,24 @@ def run_automatic_assessment(durian_id: str, owner: str = "server") -> dict:
 
         audio = _capture_chamber_audio(secs, sr)
         if tap_thread is not None:
-            tap_thread.join(timeout=2.0)
-        dur_ms = int((time.time() - t0) * 1000)
+            tap_thread.join(timeout=1.5)
+        dur_ms = int((time.monotonic() - t0) * 1000)
 
+        t_val = time.monotonic()
         peak, ratio = _tap_levels(audio, sr)
         if peak < min_peak:
             raise RuntimeError(f"Chamber microphone signal too weak (peak={peak:.4f} < {min_peak})")
         if ratio < min_ratio:
             raise RuntimeError(f"No clear tap detected (transient ratio {ratio:.1f}x < {min_ratio:.1f}x). Tap the durian during capture and retry.")
-
         audio = match_microphone_level(audio, peak, cfg)
-        t_proc = time.time()
+        val_ms = int((time.monotonic() - t_val) * 1000)
+
+        t_proc = time.monotonic()
         best, conf, scores = run_tflite(audio)
-        proc_ms = int((time.time() - t_proc) * 1000)
+        proc_ms = int((time.monotonic() - t_proc) * 1000)
+        total_ms = int((time.monotonic() - t0) * 1000)
+        timings = {"capture_ms": dur_ms, "validate_ms": val_ms, "inference_ms": proc_ms, "total_ms": total_ms}
+        print(f"[ECHORIPEN] assess={durian_id} class={best} conf={conf:.2f} peak={peak:.4f} ratio={ratio:.1f}x timings={timings}", flush=True)
 
         fname = f"{durian_id}-{int(time.time())}.wav"
         if wav_write is not None:
@@ -566,6 +673,7 @@ def run_automatic_assessment(durian_id: str, owner: str = "server") -> dict:
             "scores": scores,
             "recording_duration_ms": dur_ms,
             "processing_duration_ms": proc_ms,
+            "timings_ms": timings,
             "audio_url": f"/audio/{fname}",
             "simulated": False,
         }
